@@ -33,41 +33,72 @@ func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWri
 		return
 	}
 
+	var resume streamID
+	lastID := r.Header.Get("Last-Event-ID")
+	if lastID != "" {
+		var err error
+		resume, err = parseStreamID(lastID)
+		if err != nil {
+			http.Error(w, "invalid Last-Event-ID", http.StatusBadRequest)
+			return
+		}
+	}
+
 	cursor, err := latestEventID(ctx, redisClient, topic)
 	if err != nil {
 		http.Error(w, "failed to read topic", http.StatusServiceUnavailable)
 		return
 	}
-
-	lastID := r.Header.Get("Last-Event-ID")
-	if lastID != "" {
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-		if err := replayEvents(ctx, redisClient, w, flusher, topic, lastID); err != nil {
-			return
-		}
-		cursor, err = latestEventID(ctx, redisClient, topic)
-		if err != nil {
-			return
-		}
-	}
-
 	sub := broker.subscribe(redisClient, topic, cursor)
 	defer broker.unsubscribe(topic, sub)
 
-	if lastID == "" {
-		w.WriteHeader(http.StatusOK)
+	snapshot, err := latestEventID(ctx, redisClient, topic)
+	if err != nil {
+		http.Error(w, "failed to read topic", http.StatusServiceUnavailable)
+		return
+	}
+	through, err := parseStreamID(snapshot)
+	if err != nil {
+		http.Error(w, "invalid topic cursor", http.StatusInternalServerError)
+		return
+	}
+
+	write := func(message redis.XMessage) error {
+		eventType, typeOK := message.Values["type"].(string)
+		payload, payloadOK := message.Values["payload"].(string)
+		if !typeOK || !payloadOK {
+			return nil
+		}
+		if _, err := fmt.Fprintf(w, "id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload); err != nil {
+			return err
+		}
 		flusher.Flush()
+		return nil
+	}
+
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	if lastID != "" && through.after(resume) {
+		if err := replayEvents(ctx, redisClient, topic, resume, through, write); err != nil {
+			return
+		}
+	}
+	if resume.after(through) {
+		through = resume
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case msg := <-sub.messages:
-			if _, err := w.Write([]byte(msg)); err != nil {
+		case message := <-sub.messages:
+			id, err := parseStreamID(message.ID)
+			if err != nil || !id.after(through) {
+				continue
+			}
+			if err := write(message); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

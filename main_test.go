@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func TestStreamlineRedisFlow(t *testing.T) {
@@ -209,6 +212,79 @@ func TestStreamlineIsolatesTopicsAcrossServers(t *testing.T) {
 		want := fmt.Sprintf("data: {type: NOTICE, payload: %s}", topics[i])
 		if scanner.Text() != want {
 			t.Errorf("subscription %d: got %q, want %q (%v)", i, scanner.Text(), want, scanner.Err())
+		}
+	}
+}
+
+type pausedReplayWriter struct {
+	http.ResponseWriter
+	resume <-chan struct{}
+}
+
+func (w *pausedReplayWriter) Flush() {
+	w.ResponseWriter.(http.Flusher).Flush()
+	<-w.resume
+}
+
+func TestStreamlineReplaysIntoLiveDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	redisClient := NewRedisClient()
+	defer redisClient.Close()
+	topic := fmt.Sprintf("replay-handoff-%d", time.Now().UnixNano())
+	defer redisClient.Del(ctx, "events:"+topic)
+
+	publish := func(payload string) string {
+		t.Helper()
+		id, err := redisClient.XAdd(ctx, &redis.XAddArgs{
+			Stream: "events:" + topic,
+			Values: map[string]any{"type": "NOTICE", "payload": payload},
+		}).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	lastID := publish("already seen")
+	want := make([]string, 0, 132)
+	for i := range 130 {
+		want = append(want, publish(fmt.Sprintf("historical %d", i)))
+	}
+
+	resume := make(chan struct{})
+	var resumeOnce sync.Once
+	unpause := func() { resumeOnce.Do(func() { close(resume) }) }
+	handler := newHandler(&Broker{}, redisClient)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(&pausedReplayWriter{ResponseWriter: w, resume: resume}, r)
+	}))
+	defer server.Close()
+	defer unpause()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/stream?topic="+topic, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", lastID)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("subscribe: status %d", resp.StatusCode)
+	}
+
+	want = append(want, publish("published during replay"), publish("also live"))
+	unpause()
+
+	scanner := bufio.NewScanner(resp.Body)
+	for _, id := range want {
+		for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "id: ") {
+		}
+		if scanner.Text() != "id: "+id {
+			t.Fatalf("got %q, want ID %s (%v)", scanner.Text(), id, scanner.Err())
 		}
 	}
 }

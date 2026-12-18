@@ -8,7 +8,7 @@ import (
 )
 
 type subscription struct {
-	messages chan string
+	messages chan redis.XMessage
 	done     chan struct{}
 }
 
@@ -34,12 +34,12 @@ func (b *Broker) subscribe(client *redis.Client, topic, cursor string) *subscrip
 		ctx, cancel := context.WithCancel(context.Background())
 		reader = &topicReader{subscribers: make(map[*subscription]struct{}), cancel: cancel}
 		b.topics[topic] = reader
-		go readTopic(ctx, client, "events:"+topic, cursor, func(message string) {
+		go readTopic(ctx, client, "events:"+topic, cursor, func(message redis.XMessage) {
 			b.broadcast(reader, message)
 		})
 	}
 
-	sub := &subscription{messages: make(chan string), done: make(chan struct{})}
+	sub := &subscription{messages: make(chan redis.XMessage), done: make(chan struct{})}
 	reader.subscribers[sub] = struct{}{}
 	return sub
 }
@@ -57,7 +57,7 @@ func (b *Broker) unsubscribe(topic string, sub *subscription) {
 	}
 }
 
-func (b *Broker) broadcast(reader *topicReader, message string) {
+func (b *Broker) broadcast(reader *topicReader, message redis.XMessage) {
 	b.mu.Lock()
 	subscribers := make([]*subscription, 0, len(reader.subscribers))
 	for sub := range reader.subscribers {

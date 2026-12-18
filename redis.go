@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -37,7 +38,7 @@ func latestEventID(ctx context.Context, client *redis.Client, topic string) (str
 	return messages[0].ID, nil
 }
 
-func readTopic(ctx context.Context, client *redis.Client, stream, cursor string, deliver func(string)) {
+func readTopic(ctx context.Context, client *redis.Client, stream, cursor string, deliver func(redis.XMessage)) {
 	for ctx.Err() == nil {
 		results, err := client.XRead(ctx, &redis.XReadArgs{
 			Streams: []string{stream, cursor},
@@ -58,34 +59,53 @@ func readTopic(ctx context.Context, client *redis.Client, stream, cursor string,
 		for _, result := range results {
 			for _, message := range result.Messages {
 				cursor = message.ID
-				eventType, typeOK := message.Values["type"].(string)
-				payload, payloadOK := message.Values["payload"].(string)
-				if typeOK && payloadOK {
-					deliver(fmt.Sprintf("id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload))
-				}
+				deliver(message)
 			}
 		}
 	}
 }
 
-func replayEvents(ctx context.Context, client *redis.Client, w http.ResponseWriter, flusher http.Flusher, topic, lastID string) error {
-	results, err := client.XRange(ctx, "events:"+topic, lastID, "+").Result()
+type streamID struct {
+	millis   uint64
+	sequence uint64
+}
+
+func parseStreamID(raw string) (streamID, error) {
+	millis, sequence, full := strings.Cut(raw, "-")
+	if !full {
+		sequence = "0"
+	}
+	ms, err := strconv.ParseUint(millis, 10, 64)
 	if err != nil {
-		return err
+		return streamID{}, err
 	}
+	seq, err := strconv.ParseUint(sequence, 10, 64)
+	return streamID{millis: ms, sequence: seq}, err
+}
 
-	for _, message := range results {
-		if message.ID == lastID {
-			continue
+func (id streamID) after(other streamID) bool {
+	return id.millis > other.millis || (id.millis == other.millis && id.sequence > other.sequence)
+}
+
+func (id streamID) String() string {
+	return fmt.Sprintf("%d-%d", id.millis, id.sequence)
+}
+
+func replayEvents(ctx context.Context, client *redis.Client, topic string, from, through streamID, deliver func(redis.XMessage) error) error {
+	cursor := from.String()
+	for {
+		messages, err := client.XRangeN(ctx, "events:"+topic, "("+cursor, through.String(), 128).Result()
+		if err != nil {
+			return err
 		}
-
-		eventType := message.Values["type"].(string)
-		payload := message.Values["payload"].(string)
-		msg := fmt.Sprintf("id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload)
-
-		w.Write([]byte(msg))
-		flusher.Flush()
+		for _, message := range messages {
+			if err := deliver(message); err != nil {
+				return err
+			}
+			cursor = message.ID
+		}
+		if len(messages) < 128 {
+			return nil
+		}
 	}
-
-	return nil
 }
