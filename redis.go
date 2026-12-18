@@ -12,7 +12,7 @@ import (
 )
 
 func NewRedisClient() *redis.Client {
-	return redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	return redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 }
 
 func publishEvent(ctx context.Context, client *redis.Client, topic string, event Event) error {

@@ -7,9 +7,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const subscriberBuffer = 64
+
 type subscription struct {
 	messages chan redis.XMessage
 	done     chan struct{}
+	after    streamID
 }
 
 type topicReader struct {
@@ -35,11 +38,16 @@ func (b *Broker) subscribe(client *redis.Client, topic, cursor string) *subscrip
 		reader = &topicReader{subscribers: make(map[*subscription]struct{}), cancel: cancel}
 		b.topics[topic] = reader
 		go readTopic(ctx, client, "events:"+topic, cursor, func(message redis.XMessage) {
-			b.broadcast(reader, message)
+			b.broadcast(topic, reader, message)
 		})
 	}
 
-	sub := &subscription{messages: make(chan redis.XMessage), done: make(chan struct{})}
+	after, _ := parseStreamID(cursor)
+	sub := &subscription{
+		messages: make(chan redis.XMessage, subscriberBuffer),
+		done:     make(chan struct{}),
+		after:    after,
+	}
 	reader.subscribers[sub] = struct{}{}
 	return sub
 }
@@ -49,6 +57,15 @@ func (b *Broker) unsubscribe(topic string, sub *subscription) {
 	defer b.mu.Unlock()
 
 	reader := b.topics[topic]
+	if reader == nil {
+		return
+	}
+	if _, exists := reader.subscribers[sub]; exists {
+		b.remove(topic, reader, sub)
+	}
+}
+
+func (b *Broker) remove(topic string, reader *topicReader, sub *subscription) {
 	delete(reader.subscribers, sub)
 	close(sub.done)
 	if len(reader.subscribers) == 0 {
@@ -57,18 +74,22 @@ func (b *Broker) unsubscribe(topic string, sub *subscription) {
 	}
 }
 
-func (b *Broker) broadcast(reader *topicReader, message redis.XMessage) {
-	b.mu.Lock()
-	subscribers := make([]*subscription, 0, len(reader.subscribers))
-	for sub := range reader.subscribers {
-		subscribers = append(subscribers, sub)
+func (b *Broker) broadcast(topic string, reader *topicReader, message redis.XMessage) {
+	id, err := parseStreamID(message.ID)
+	if err != nil {
+		return
 	}
-	b.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	for _, sub := range subscribers {
+	for sub := range reader.subscribers {
+		if !id.after(sub.after) {
+			continue
+		}
 		select {
 		case sub.messages <- message:
-		case <-sub.done:
+		default:
+			b.remove(topic, reader, sub)
 		}
 	}
 }

@@ -1,12 +1,26 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/redis/go-redis/v9"
+)
+
+const (
+	heartbeatInterval  = 15 * time.Second
+	streamWriteTimeout = 3 * time.Second
+	shutdownTimeout    = 5 * time.Second
 )
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -15,7 +29,7 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("OK"))
 }
 
-func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWriter, r *http.Request) {
+func streamHandler(broker *Broker, redisClient *redis.Client, heartbeat time.Duration, w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -27,7 +41,7 @@ func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWri
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
@@ -63,21 +77,40 @@ func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWri
 		return
 	}
 
+	controller := http.NewResponseController(w)
+	flush := func(data string) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-sub.done:
+			return context.Canceled
+		default:
+		}
+		if err := controller.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		defer controller.SetWriteDeadline(time.Time{})
+		if data != "" {
+			if _, err := io.WriteString(w, data); err != nil {
+				return err
+			}
+		}
+		return controller.Flush()
+	}
+
 	write := func(message redis.XMessage) error {
 		eventType, typeOK := message.Values["type"].(string)
 		payload, payloadOK := message.Values["payload"].(string)
 		if !typeOK || !payloadOK {
 			return nil
 		}
-		if _, err := fmt.Fprintf(w, "id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
+		return flush(fmt.Sprintf("id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload))
 	}
 
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	if err := flush(""); err != nil {
+		return
+	}
 
 	if lastID != "" && through.after(resume) {
 		if err := replayEvents(ctx, redisClient, topic, resume, through, write); err != nil {
@@ -87,10 +120,18 @@ func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWri
 	if resume.after(through) {
 		through = resume
 	}
+	ticker := time.NewTicker(heartbeat)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sub.done:
+			return
+		case <-ticker.C:
+			if err := flush(": heartbeat\n\n"); err != nil {
+				return
+			}
 		case message := <-sub.messages:
 			id, err := parseStreamID(message.ID)
 			if err != nil || !id.after(through) {
@@ -136,34 +177,63 @@ func publishEventsHandler(redis *redis.Client, w http.ResponseWriter, r *http.Re
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func newHandler(broker *Broker, redisClient *redis.Client) http.Handler {
+func newHandler(broker *Broker, redisClient *redis.Client, heartbeat time.Duration) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
-	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) { streamHandler(broker, redisClient, w, r) })
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) { streamHandler(broker, redisClient, heartbeat, w, r) })
 	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) { publishEventsHandler(redisClient, w, r) })
 	return mux
 }
 
-func startServer(port string) error {
-	fmt.Printf("streamline server starting on port %s...\n", port)
+func serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	server := &http.Server{
+		Handler: handler,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		deadline, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		err := server.Shutdown(deadline)
+		if err != nil {
+			server.Close()
+		}
+		stopped <- err
+	}()
 
-	broker := &Broker{}
+	err := server.Serve(listener)
+	cancel()
+	shutdownErr := <-stopped
+	if errors.Is(err, http.ErrServerClosed) {
+		return shutdownErr
+	}
+	return err
+}
 
-	redisClient := NewRedisClient()
-	defer redisClient.Close()
-
-	if err := http.ListenAndServe(":"+port, newHandler(broker, redisClient)); err != nil {
+func startServer(ctx context.Context, port string) error {
+	listener, err := net.Listen("tcp", ":"+port)
+	if err != nil {
 		return err
 	}
-	return nil
+	redisClient := NewRedisClient()
+	defer redisClient.Close()
+	fmt.Printf("streamline server listening on %s\n", listener.Addr())
+	return serve(ctx, listener, newHandler(&Broker{}, redisClient, heartbeatInterval))
 }
 
 func main() {
 	port := flag.String("port", "8080", "port to listen on")
 	flag.Parse()
 
-	err := startServer(*port)
-	if err != nil {
-		fmt.Println("server failed to start:", err.Error())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := startServer(ctx, *port); err != nil {
+		fmt.Fprintln(os.Stderr, "server failed:", err)
+		os.Exit(1)
 	}
 }

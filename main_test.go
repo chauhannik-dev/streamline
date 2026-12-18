@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,7 +30,7 @@ func TestStreamlineRedisFlow(t *testing.T) {
 		t.Fatalf("Redis is not available: %v", err)
 	}
 
-	server := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	server := httptest.NewServer(newHandler(&Broker{}, redisClient, heartbeatInterval))
 	defer server.Close()
 
 	// 1. Subscribe to SSE endpoint
@@ -104,7 +106,7 @@ func TestStreamlineEventReplay(t *testing.T) {
 		t.Fatalf("Redis is not available: %v", err)
 	}
 
-	server := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	server := httptest.NewServer(newHandler(&Broker{}, redisClient, heartbeatInterval))
 	defer server.Close()
 
 	// 1. POST an event first (before any stream connection)
@@ -164,9 +166,9 @@ func TestStreamlineEventReplay(t *testing.T) {
 func TestStreamlineIsolatesTopicsAcrossServers(t *testing.T) {
 	redisClient := NewRedisClient()
 	defer redisClient.Close()
-	first := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	first := httptest.NewServer(newHandler(&Broker{}, redisClient, heartbeatInterval))
 	defer first.Close()
-	second := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	second := httptest.NewServer(newHandler(&Broker{}, redisClient, heartbeatInterval))
 	defer second.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -221,6 +223,10 @@ type pausedReplayWriter struct {
 	resume <-chan struct{}
 }
 
+func (w *pausedReplayWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *pausedReplayWriter) Flush() {
 	w.ResponseWriter.(http.Flusher).Flush()
 	<-w.resume
@@ -255,7 +261,7 @@ func TestStreamlineReplaysIntoLiveDelivery(t *testing.T) {
 	resume := make(chan struct{})
 	var resumeOnce sync.Once
 	unpause := func() { resumeOnce.Do(func() { close(resume) }) }
-	handler := newHandler(&Broker{}, redisClient)
+	handler := newHandler(&Broker{}, redisClient, heartbeatInterval)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(&pausedReplayWriter{ResponseWriter: w, resume: resume}, r)
 	}))
@@ -286,5 +292,86 @@ func TestStreamlineReplaysIntoLiveDelivery(t *testing.T) {
 		if scanner.Text() != "id: "+id {
 			t.Fatalf("got %q, want ID %s (%v)", scanner.Text(), id, scanner.Err())
 		}
+	}
+}
+
+func TestBrokerDisconnectsSlowSubscriber(t *testing.T) {
+	slow := &subscription{messages: make(chan redis.XMessage, subscriberBuffer), done: make(chan struct{})}
+	fast := &subscription{messages: make(chan redis.XMessage, subscriberBuffer), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reader := &topicReader{
+		subscribers: map[*subscription]struct{}{slow: {}, fast: {}},
+		cancel:      cancel,
+	}
+	broker := &Broker{topics: map[string]*topicReader{"alerts": reader}}
+
+	for i := 1; i <= subscriberBuffer+1; i++ {
+		message := redis.XMessage{ID: fmt.Sprintf("1-%d", i)}
+		broker.broadcast("alerts", reader, message)
+		select {
+		case got := <-fast.messages:
+			if got.ID != message.ID {
+				t.Fatalf("got %s, want %s", got.ID, message.ID)
+			}
+		default:
+			t.Fatal("fast subscriber missed an event")
+		}
+	}
+
+	select {
+	case <-slow.done:
+	default:
+		t.Fatal("slow subscriber remains connected")
+	}
+	broker.unsubscribe("alerts", slow)
+	broker.unsubscribe("alerts", fast)
+	if ctx.Err() != context.Canceled {
+		t.Fatal("reader still runs after the last subscriber left")
+	}
+}
+
+func TestStreamlineHeartbeatsAndShutdown(t *testing.T) {
+	redisClient := NewRedisClient()
+	defer redisClient.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- serve(serverCtx, listener, newHandler(&Broker{}, redisClient, 10*time.Millisecond))
+	}()
+
+	requestCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "http://"+listener.Addr().String()+"/stream?topic=alerts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil || line != ": heartbeat\n" {
+		t.Fatalf("got %q (%v), want a heartbeat", line, err)
+	}
+	stop()
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("stream did not close cleanly: %v", err)
+	}
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-requestCtx.Done():
+		t.Fatal("server did not shut down")
 	}
 }
