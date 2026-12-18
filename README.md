@@ -56,6 +56,8 @@ Content-Type: application/json
 }
 ```
 
+The payload can be any JSON value. The response is HTTP 200 with `{"status":"ok"}`.
+
 ### Subscribe to a topic
 
 ```http
@@ -65,11 +67,13 @@ GET /stream?topic=deployments
 Returns a persistent `text/event-stream` connection:
 
 ```
-id: 182
+id: 1727964000000-0
 event: DEPLOYMENT_STARTED
 data: {"service":"payments","version":"v1.8.2"}
 
 ```
+
+On reconnect, send the last received `id` as the `Last-Event-ID` header to resume after that event. A new subscription without that header starts with live events.
 
 ### Health check
 
@@ -84,18 +88,39 @@ GET /health
 - **Redis Streams** — distributed event storage, ordering, and replay
 - **Docker / Docker Compose** — multi-instance local deployment
 
-## Running
+## Running locally
+
+Start Redis on port `6379`, then run the server with Go 1.25.
 
 ```bash
-go run main.go
+go run .
 ```
 
-The server starts on port `8080`.
+The server defaults to port `8080`. Set `REDIS_ADDR` or pass `-port` to change either address.
 
 ```bash
-# Health check
 curl http://localhost:8080/health
-
-# Subscribe to events
-curl -N http://localhost:8080/stream?topic=deployments
+curl -N 'http://localhost:8080/stream?topic=deployments'
 ```
+
+## Running two instances with Docker Compose
+
+```bash
+docker compose up --build
+```
+
+The instances listen on ports `8080` and `8081` and share one Redis server. To check delivery across instances, subscribe on `8081` and publish to `8080` from another terminal.
+
+```bash
+curl -N 'http://localhost:8081/stream?topic=deployments'
+```
+
+```bash
+curl http://localhost:8080/events \
+  -H 'Content-Type: application/json' \
+  -d '{"topic":"deployments","type":"DEPLOYMENT_STARTED","payload":{"service":"payments","version":"v1.8.2"}}'
+```
+
+## Testing
+
+With Redis running at `REDIS_ADDR` (default `localhost:6379`), run `go test -race ./...`.

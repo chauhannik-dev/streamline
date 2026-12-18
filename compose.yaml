@@ -1,0 +1,25 @@
+x-streamline: &streamline
+  image: streamline:local
+  build: .
+  environment:
+    REDIS_ADDR: redis:6379
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 10
+  streamline:
+    <<: *streamline
+    ports:
+      - "8080:8080"
+  streamline-replica:
+    <<: *streamline
+    ports:
+      - "8081:8080"

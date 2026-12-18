@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -12,19 +14,35 @@ import (
 )
 
 func NewRedisClient() *redis.Client {
-	return redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		addr = "localhost:6379"
+	}
+	return redis.NewClient(&redis.Options{Addr: addr, ContextTimeoutEnabled: true})
 }
 
-func publishEvent(ctx context.Context, client *redis.Client, topic string, event Event) error {
-	_, err := client.XAdd(ctx, &redis.XAddArgs{
-		Stream: "events:" + topic,
-		Values: map[string]interface{}{
-			"type":    event.Type,
-			"payload": event.Payload,
-		},
-	}).Result()
+func publishEvent(ctx context.Context, client *redis.Client, event Event) error {
+	raw := event.Payload
+	if len(raw) == 0 {
+		raw = json.RawMessage(`""`)
+	}
+	var legacy string
+	if raw[0] == '"' {
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			return err
+		}
+	} else {
+		legacy = string(raw)
+	}
 
-	return err
+	return client.XAdd(ctx, &redis.XAddArgs{
+		Stream: "events:" + event.Topic,
+		Values: map[string]any{
+			"type":         event.Type,
+			"payload":      legacy,
+			"payload_json": string(raw),
+		},
+	}).Err()
 }
 
 func latestEventID(ctx context.Context, client *redis.Client, topic string) (string, error) {

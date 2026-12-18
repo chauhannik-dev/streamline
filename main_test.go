@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -51,11 +52,15 @@ func TestStreamlineRedisFlow(t *testing.T) {
 	}
 
 	// Read SSE messages in background channel
+	eventName := make(chan string, 1)
 	msgChan := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(resp.Body)
 		for scanner.Scan() {
 			line := scanner.Text()
+			if name, ok := strings.CutPrefix(line, "event: "); ok {
+				eventName <- name
+			}
 			if strings.HasPrefix(line, "data: ") {
 				msgChan <- strings.TrimPrefix(line, "data: ")
 				return
@@ -67,7 +72,7 @@ func TestStreamlineRedisFlow(t *testing.T) {
 	eventData := Event{
 		Topic:   "deployments",
 		Type:    "DEPLOY_SUCCESS",
-		Payload: "v1.2.3 deployed successfully",
+		Payload: json.RawMessage(`{"version":"v1.2.3","status":"deployed"}`),
 	}
 	body, _ := json.Marshal(eventData)
 
@@ -84,7 +89,15 @@ func TestStreamlineRedisFlow(t *testing.T) {
 	// 3. Wait for event to arrive over SSE stream
 	select {
 	case msg := <-msgChan:
-		expected := fmt.Sprintf("{type: %s, payload: %s}", eventData.Type, eventData.Payload)
+		select {
+		case name := <-eventName:
+			if name != eventData.Type {
+				t.Errorf("got event name %q, want %q", name, eventData.Type)
+			}
+		default:
+			t.Error("missing SSE event name")
+		}
+		expected := string(eventData.Payload)
 		if msg != expected {
 			t.Errorf("expected msg %q, got %q", expected, msg)
 		} else {
@@ -109,22 +122,17 @@ func TestStreamlineEventReplay(t *testing.T) {
 	server := httptest.NewServer(newHandler(&Broker{}, redisClient, heartbeatInterval))
 	defer server.Close()
 
-	// 1. POST an event first (before any stream connection)
-	eventData := Event{
-		Topic:   "replay-test",
-		Type:    "REPLAY_EVENT",
-		Payload: "replayed payload",
+	topic := fmt.Sprintf("legacy-replay-%d", time.Now().UnixNano())
+	defer redisClient.Del(ctx, "events:"+topic)
+	if err := redisClient.XAdd(ctx, &redis.XAddArgs{
+		Stream: "events:" + topic,
+		Values: map[string]any{"type": "REPLAY_EVENT", "payload": "replayed payload"},
+	}).Err(); err != nil {
+		t.Fatal(err)
 	}
-	body, _ := json.Marshal(eventData)
-
-	postResp, err := http.Post(server.URL+"/events", "application/json", bytes.NewBuffer(body))
-	if err != nil {
-		t.Fatalf("failed to post event: %v", err)
-	}
-	defer postResp.Body.Close()
 
 	// 2. Connect with Last-Event-ID: 0-0 header
-	req, err := http.NewRequest("GET", server.URL+"/stream?topic=replay-test", nil)
+	req, err := http.NewRequest("GET", server.URL+"/stream?topic="+topic, nil)
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
@@ -152,7 +160,7 @@ func TestStreamlineEventReplay(t *testing.T) {
 
 	select {
 	case msg := <-msgChan:
-		expected := fmt.Sprintf("{type: %s, payload: %s}", eventData.Type, eventData.Payload)
+		expected := `"replayed payload"`
 		if msg != expected {
 			t.Errorf("expected replayed msg %q, got %q", expected, msg)
 		} else {
@@ -194,7 +202,7 @@ func TestStreamlineIsolatesTopicsAcrossServers(t *testing.T) {
 	}
 
 	for _, topic := range []string{"alerts", "deployments"} {
-		body, err := json.Marshal(Event{Topic: topic, Type: "NOTICE", Payload: topic})
+		body, err := json.Marshal(Event{Topic: topic, Type: "NOTICE", Payload: json.RawMessage(strconv.Quote(topic))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,7 +219,7 @@ func TestStreamlineIsolatesTopicsAcrossServers(t *testing.T) {
 	for i, scanner := range readers {
 		for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "data: ") {
 		}
-		want := fmt.Sprintf("data: {type: NOTICE, payload: %s}", topics[i])
+		want := fmt.Sprintf("data: %q", topics[i])
 		if scanner.Text() != want {
 			t.Errorf("subscription %d: got %q, want %q (%v)", i, scanner.Text(), want, scanner.Err())
 		}
