@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -24,28 +26,43 @@ func publishEvent(ctx context.Context, client *redis.Client, topic string, event
 	return err
 }
 
-func startConsumer(ctx context.Context, client *redis.Client, broker *Broker, topic string) (err error) {
-	lastId := "$"
-	for {
-		results, err := client.XRead(ctx, &redis.XReadArgs{
-			Streams: []string{fmt.Sprintf("events:%s", topic), lastId},
-			Block:   0,
-		}).Result()
+func latestEventID(ctx context.Context, client *redis.Client, topic string) (string, error) {
+	messages, err := client.XRevRangeN(ctx, "events:"+topic, "+", "-", 1).Result()
+	if err != nil {
+		return "", err
+	}
+	if len(messages) == 0 {
+		return "0-0", nil
+	}
+	return messages[0].ID, nil
+}
 
+func readTopic(ctx context.Context, client *redis.Client, stream, cursor string, deliver func(string)) {
+	for ctx.Err() == nil {
+		results, err := client.XRead(ctx, &redis.XReadArgs{
+			Streams: []string{stream, cursor},
+			Block:   time.Second,
+			Count:   128,
+		}).Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
 		if err != nil {
-			return err
+			select {
+			case <-ctx.Done():
+			case <-time.After(250 * time.Millisecond):
+			}
+			continue
 		}
 
-		for _, stream := range results {
-			for _, message := range stream.Messages {
-				eventType := message.Values["type"].(string)
-				payload := message.Values["payload"].(string)
-
-				msg := fmt.Sprintf("id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload)
-
-				broker.Broadcast(msg)
-
-				lastId = message.ID
+		for _, result := range results {
+			for _, message := range result.Messages {
+				cursor = message.ID
+				eventType, typeOK := message.Values["type"].(string)
+				payload, payloadOK := message.Values["payload"].(string)
+				if typeOK && payloadOK {
+					deliver(fmt.Sprintf("id: %s\ndata: {type: %s, payload: %s}\n\n", message.ID, eventType, payload))
+				}
 			}
 		}
 	}

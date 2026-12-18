@@ -25,25 +25,7 @@ func TestStreamlineRedisFlow(t *testing.T) {
 		t.Fatalf("Redis is not available: %v", err)
 	}
 
-	broker := &Broker{
-		subscribers: make(map[chan string]bool),
-	}
-
-	// Start consumer goroutine for 'deployments'
-	consumerCtx, consumerCancel := context.WithCancel(context.Background())
-	defer consumerCancel()
-	go startConsumer(consumerCtx, redisClient, broker, "deployments")
-
-	// Set up HTTP test server
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
-		streamHandler(broker, redisClient, w, r)
-	})
-	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
-		publishEventsHandler(broker, redisClient, w, r)
-	})
-
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(newHandler(&Broker{}, redisClient))
 	defer server.Close()
 
 	// 1. Subscribe to SSE endpoint
@@ -75,9 +57,6 @@ func TestStreamlineRedisFlow(t *testing.T) {
 			}
 		}
 	}()
-
-	// Allow consumer to start XREAD loop
-	time.Sleep(100 * time.Millisecond)
 
 	// 2. POST an event to /events
 	eventData := Event{
@@ -122,19 +101,7 @@ func TestStreamlineEventReplay(t *testing.T) {
 		t.Fatalf("Redis is not available: %v", err)
 	}
 
-	broker := &Broker{
-		subscribers: make(map[chan string]bool),
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
-		streamHandler(broker, redisClient, w, r)
-	})
-	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
-		publishEventsHandler(broker, redisClient, w, r)
-	})
-
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(newHandler(&Broker{}, redisClient))
 	defer server.Close()
 
 	// 1. POST an event first (before any stream connection)
@@ -191,3 +158,57 @@ func TestStreamlineEventReplay(t *testing.T) {
 	}
 }
 
+func TestStreamlineIsolatesTopicsAcrossServers(t *testing.T) {
+	redisClient := NewRedisClient()
+	defer redisClient.Close()
+	first := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	defer first.Close()
+	second := httptest.NewServer(newHandler(&Broker{}, redisClient))
+	defer second.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	topics := []string{"deployments", "alerts", "alerts"}
+	servers := []*httptest.Server{first, first, second}
+	readers := make([]*bufio.Scanner, len(topics))
+	for i, topic := range topics {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, servers[i].URL+"/stream?topic="+topic, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := servers[i].Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("subscribe to %s: status %d", topic, resp.StatusCode)
+		}
+		readers[i] = bufio.NewScanner(resp.Body)
+	}
+
+	for _, topic := range []string{"alerts", "deployments"} {
+		body, err := json.Marshal(Event{Topic: topic, Type: "NOTICE", Payload: topic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := second.Client().Post(second.URL+"/events", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("publish to %s: status %d", topic, resp.StatusCode)
+		}
+	}
+
+	for i, scanner := range readers {
+		for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "data: ") {
+		}
+		want := fmt.Sprintf("data: {type: NOTICE, payload: %s}", topics[i])
+		if scanner.Text() != want {
+			t.Errorf("subscription %d: got %q, want %q (%v)", i, scanner.Text(), want, scanner.Err())
+		}
+	}
+}

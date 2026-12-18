@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -34,31 +33,46 @@ func streamHandler(broker *Broker, redisClient *redis.Client, w http.ResponseWri
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	lastProcessedId := r.Header.Get("Last-Event-ID")
-	if lastProcessedId != "" {
-		replayEvents(ctx, redisClient, w, flusher, topic, lastProcessedId)
+	cursor, err := latestEventID(ctx, redisClient, topic)
+	if err != nil {
+		http.Error(w, "failed to read topic", http.StatusServiceUnavailable)
+		return
 	}
 
-	ch := make(chan string)
-	broker.Subscribe(ch)
+	lastID := r.Header.Get("Last-Event-ID")
+	if lastID != "" {
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		if err := replayEvents(ctx, redisClient, w, flusher, topic, lastID); err != nil {
+			return
+		}
+		cursor, err = latestEventID(ctx, redisClient, topic)
+		if err != nil {
+			return
+		}
+	}
 
+	sub := broker.subscribe(redisClient, topic, cursor)
+	defer broker.unsubscribe(topic, sub)
+
+	if lastID == "" {
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Println("client disconnected")
-			broker.Unsubscribe(ch)
 			return
-		case msg := <-ch:
-			w.Write([]byte(msg))
+		case msg := <-sub.messages:
+			if _, err := w.Write([]byte(msg)); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
 }
 
-func publishEventsHandler(broker *Broker, redis *redis.Client, w http.ResponseWriter, r *http.Request) {
+func publishEventsHandler(redis *redis.Client, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -79,8 +93,6 @@ func publishEventsHandler(broker *Broker, redis *redis.Client, w http.ResponseWr
 		return
 	}
 
-	// broker.Broadcast(fmt.Sprintf("{type: %s, payload: %s}", event.Type, event.Payload))
-
 	ctx := r.Context()
 	err = publishEvent(ctx, redis, event.Topic, event)
 	if err != nil {
@@ -93,24 +105,23 @@ func publishEventsHandler(broker *Broker, redis *redis.Client, w http.ResponseWr
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func startServer(port string) error {
-	fmt.Printf("streamline server starting on port %s...\n", port)
-
-	broker := &Broker{
-		subscribers: make(map[chan string]bool),
-	}
-
-	redisClient := NewRedisClient()
-
+func newHandler(broker *Broker, redisClient *redis.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) { streamHandler(broker, redisClient, w, r) })
-	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) { publishEventsHandler(broker, redisClient, w, r) })
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) { publishEventsHandler(redisClient, w, r) })
+	return mux
+}
 
-	// Start the consumer
-	go startConsumer(context.Background(), redisClient, broker, "deployments")
+func startServer(port string) error {
+	fmt.Printf("streamline server starting on port %s...\n", port)
 
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	broker := &Broker{}
+
+	redisClient := NewRedisClient()
+	defer redisClient.Close()
+
+	if err := http.ListenAndServe(":"+port, newHandler(broker, redisClient)); err != nil {
 		return err
 	}
 	return nil

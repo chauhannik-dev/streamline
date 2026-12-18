@@ -1,35 +1,74 @@
 package main
 
-import "sync"
+import (
+	"context"
+	"sync"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type subscription struct {
+	messages chan string
+	done     chan struct{}
+}
+
+type topicReader struct {
+	subscribers map[*subscription]struct{}
+	cancel      context.CancelFunc
+}
 
 type Broker struct {
-	subscribers map[chan string]bool
-	mu          sync.RWMutex
+	mu     sync.Mutex
+	topics map[string]*topicReader
 }
 
-func (b *Broker) Subscribe(ch chan string) {
+func (b *Broker) subscribe(client *redis.Client, topic, cursor string) *subscription {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	b.subscribers[ch] = true
-
-	b.mu.Unlock()
-}
-
-func (b *Broker) Unsubscribe(ch chan string) {
-	b.mu.Lock()
-
-	delete(b.subscribers, ch)
-	close(ch)
-
-	b.mu.Unlock()
-}
-
-func (b *Broker) Broadcast(msg string) {
-	b.mu.RLock()
-
-	for channel, _ := range b.subscribers {
-		channel <- msg
+	if b.topics == nil {
+		b.topics = make(map[string]*topicReader)
+	}
+	reader := b.topics[topic]
+	if reader == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		reader = &topicReader{subscribers: make(map[*subscription]struct{}), cancel: cancel}
+		b.topics[topic] = reader
+		go readTopic(ctx, client, "events:"+topic, cursor, func(message string) {
+			b.broadcast(reader, message)
+		})
 	}
 
-	b.mu.RUnlock()
+	sub := &subscription{messages: make(chan string), done: make(chan struct{})}
+	reader.subscribers[sub] = struct{}{}
+	return sub
+}
+
+func (b *Broker) unsubscribe(topic string, sub *subscription) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	reader := b.topics[topic]
+	delete(reader.subscribers, sub)
+	close(sub.done)
+	if len(reader.subscribers) == 0 {
+		delete(b.topics, topic)
+		reader.cancel()
+	}
+}
+
+func (b *Broker) broadcast(reader *topicReader, message string) {
+	b.mu.Lock()
+	subscribers := make([]*subscription, 0, len(reader.subscribers))
+	for sub := range reader.subscribers {
+		subscribers = append(subscribers, sub)
+	}
+	b.mu.Unlock()
+
+	for _, sub := range subscribers {
+		select {
+		case sub.messages <- message:
+		case <-sub.done:
+		}
+	}
 }
